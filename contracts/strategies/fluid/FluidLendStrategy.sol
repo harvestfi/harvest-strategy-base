@@ -29,6 +29,11 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
 
     address[] public rewardTokens;
 
+    // Fluid refused the fee redemption or the supply (see _handleFee and _supply): nothing is lost, the fee
+    // stays pending and the amount not supplied stays in the strategy until a later hard work supplies it
+    event FeeRedeemSkipped(uint256 fee);
+    event SupplySkipped(uint256 amount);
+
     constructor() BaseUpgradeableStrategy() {
         assert(
             _FTOKEN_SLOT ==
@@ -149,6 +154,16 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
     }
 
     /**
+     * @notice Fluid refuses any supply or withdrawal below a per-token minimum, so a position below it could not
+     * be taken out anymore. The strategy does not supply when its Fluid position would stay below minPosition(),
+     * and takes the whole position out rather than redeem part of it and leave less than minPosition() behind
+     * (withdrawToVault). The wrappers set it with a margin above Fluid's minimum, for rounding.
+     */
+    function minPosition() public view virtual returns (uint256) {
+        return 0;
+    }
+
+    /**
      * @notice Processes any pending fees, redeems the fee amount, and sends to the controller.
      */
     function _handleFee() internal {
@@ -164,8 +179,12 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
                     fee.sub(availableBalance),
                     IERC4626(fToken()).maxWithdraw(address(this))
                 );
-                if (redeemable > 0) {
-                    _redeem(redeemable);
+                // Fluid rejects any supply or withdraw below a per-token minimum (FluidLiquidityError
+                // 11024, OperateAmountTooSmall). A fee that cannot be redeemed stays pending instead:
+                // collecting the fee must never block the caller.
+                if (redeemable > 0 && !_tryRedeem(redeemable)) {
+                    emit FeeRedeemSkipped(fee);
+                    return;
                 }
             }
             fee = Math.min(fee, IERC20(_underlying).balanceOf(address(this)));
@@ -199,7 +218,12 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
         uint256 underlyingBalance = IERC20(_underlying).balanceOf(
             address(this)
         );
-        if (underlyingBalance > 1e2) {
+        // Fluid rounds the new position down: a supply that would leave the position below minPosition()
+        // waits in the strategy, still counted, until it can be supplied together with later funds
+        if (
+            underlyingBalance > 1e2 &&
+            underlyingBalance.add(currentBalance()) >= minPosition()
+        ) {
             _supply(underlyingBalance);
         }
     }
@@ -248,6 +272,15 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
      */
     function withdrawToVault(uint256 amountUnderlying) public restricted {
         _accrueFee();
+        // _accrueFee() only books the fee. The stored balance is brought up to date as well, so that the
+        // limit below counts the interest the new fee was taken from.
+        _updateStoredBalance();
+        // What backs the pending fee is not the vault's to take, whichever way the funds are freed below.
+        // The vault never asks for more than investedUnderlyingBalance(), so this only limits a direct call.
+        amountUnderlying = Math.min(
+            amountUnderlying,
+            investedUnderlyingBalance()
+        );
         address _underlying = underlying();
         uint256 balance = IERC20(_underlying).balanceOf(address(this));
         if (amountUnderlying <= balance) {
@@ -256,13 +289,23 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
             return;
         }
         uint256 toRedeem = amountUnderlying.sub(balance);
-        _redeem(toRedeem);
+        // Fluid refuses a withdrawal below its minimum, and a position left below it could not be taken out
+        // later (the last holder's exit, withdrawAll, emergencyExit): in both cases take everything out
+        // instead. What the vault did not ask for is supplied again below when it is enough for
+        // _investAllUnderlying; otherwise, and while investing is paused, it stays here, still counted
+        if (
+            toRedeem.add(minPosition()) > currentBalance() ||
+            !_tryRedeem(toRedeem)
+        ) {
+            _redeemAll();
+        }
         balance = IERC20(_underlying).balanceOf(address(this));
         IERC20(_underlying).safeTransfer(
             vault(),
             Math.min(amountUnderlying, balance)
         );
-        if (balance > 1e2) {
+        balance = IERC20(_underlying).balanceOf(address(this));
+        if (balance > 1e2 && !pausedInvesting()) {
             _investAllUnderlying();
         }
         _updateStoredBalance();
@@ -305,13 +348,24 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
      * @notice Liquidates rewards by converting them to the underlying asset.
      */
     function _liquidateRewards() internal {
+        if (rewardTokens.length == 0) {
+            // No reward tokens to sell (the ETH strategy)
+            return;
+        }
         if (!sell()) {
             // Profits can be disabled for possible simplified and rapid exit
             emit ProfitsNotCollected(sell(), false);
             return;
         }
         address _rewardToken = rewardToken();
+        address _underlying = underlying();
         address _universalLiquidator = universalLiquidator();
+        // When the reward token is the underlying itself, the underlying that already sits in the strategy is
+        // principal waiting to be invested (the vault sends deposits right before the hard work), not profit.
+        // Only what the swaps below add on top of it is.
+        uint256 principal = _rewardToken == _underlying
+            ? IERC20(_underlying).balanceOf(address(this))
+            : 0;
         for (uint256 i; i < rewardTokens.length; i++) {
             address token = rewardTokens[i];
             uint256 balance = IERC20(token).balanceOf(address(this));
@@ -330,7 +384,9 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
                 );
             }
         }
-        uint256 rewardBalance = IERC20(_rewardToken).balanceOf(address(this));
+        uint256 rewardBalance = IERC20(_rewardToken)
+            .balanceOf(address(this))
+            .sub(principal);
 
         if (rewardBalance < 1e8) {
             return;
@@ -345,7 +401,6 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
             return;
         }
 
-        address _underlying = underlying();
         if (_underlying != _rewardToken) {
             IERC20(_rewardToken).safeApprove(_universalLiquidator, 0);
             IERC20(_rewardToken).safeApprove(
@@ -385,7 +440,12 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
         address _fToken = fToken();
         IERC20(_underlying).safeApprove(_fToken, 0);
         IERC20(_underlying).safeApprove(_fToken, amount);
-        IERC4626(_fToken).deposit(amount, address(this));
+        // Fluid rejects a supply below its per-token minimum. An amount that cannot be supplied yet stays in the
+        // strategy, where investedUnderlyingBalance() still counts it, and is supplied together with later funds.
+        try IERC4626(_fToken).deposit(amount, address(this)) {} catch {
+            IERC20(_underlying).safeApprove(_fToken, 0);
+            emit SupplySkipped(amount);
+        }
     }
 
     /**
@@ -402,7 +462,28 @@ contract FluidLendStrategy is BaseUpgradeableStrategy {
     }
 
     /**
+     * @notice Same as _redeem, but reports a failed withdrawal instead of reverting.
+     * @param amountUnderlying Amount of underlying tokens to redeem.
+     * @return Whether the withdrawal went through.
+     */
+    function _tryRedeem(uint256 amountUnderlying) internal returns (bool) {
+        try
+            IERC4626(fToken()).withdraw(
+                amountUnderlying,
+                address(this),
+                address(this)
+            )
+        {
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /**
      * @notice Redeems all assets from the lending pool.
+     * Deliberately reverts when Fluid refuses: an exit that silently kept part of the position would
+     * hand the vault less than it is owed.
      */
     function _redeemAll() internal {
         address _fToken = fToken();
